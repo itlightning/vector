@@ -884,6 +884,7 @@ impl Source {
             status_interval: Duration::from_secs(
                 vector_lib::file_source_common::status::DEFAULT_STATUS_INTERVAL_SECS,
             ),
+            commit_boundary: None,
         };
 
         let (file_source_tx, file_source_rx) = futures::channel::mpsc::channel::<Vec<Line>>(2);

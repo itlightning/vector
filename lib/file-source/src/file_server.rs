@@ -70,6 +70,8 @@ where
     /// Where to write the periodic status file, and how often.
     pub status_path: PathBuf,
     pub status_interval: Duration,
+    /// Files read with commit boundaries, by base name.
+    pub commit_boundary: Option<crate::CommitBoundary>,
 }
 
 /// `FileServer` as Source
@@ -396,8 +398,9 @@ where
                         filename: watcher.path.to_str().expect("not a valid path").to_owned(),
                         file_id,
                         start_offset: line.offset,
-                        end_offset: watcher.get_file_position(),
+                        end_offset: line.end_offset,
                         encoding: watcher.line_encoding_name(),
+                        commit_code: line.commit_code,
                     });
 
                     if bytes_read > self.max_read_bytes {
@@ -681,6 +684,14 @@ where
         .await
         {
             Ok(mut watcher) => {
+                if let Some(boundary) = &self.commit_boundary
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| boundary.file_names.iter().any(|f| f == name))
+                {
+                    watcher.enable_commit(boundary);
+                }
                 if let ReadFrom::Checkpoint(file_position) = read_from {
                     self.emitter.emit_file_resumed(&path, file_position);
                 } else {
@@ -805,4 +816,6 @@ pub struct Line {
     pub end_offset: u64,
     /// Encoding Standard name when transcoding is required (`None` = already UTF-8 bytes).
     pub encoding: Option<&'static str>,
+    /// The code of the commit line that released this line, in commit-boundary mode.
+    pub commit_code: Option<Bytes>,
 }

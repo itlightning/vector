@@ -32,8 +32,11 @@ enum VerifiedPeek {
     InodeMismatch,
 }
 
+pub mod commit;
 #[cfg(test)]
 mod tests;
+
+use commit::{CommitBoundary, CommitReader, Hold, MAX_HELD_BYTES, ScanState, scan};
 
 /// The watcher's byte source. Only a plain file can be measured and repositioned,
 /// which the truncate guard needs; gzip and null readers never take part.
@@ -60,6 +63,10 @@ impl Reader {
 pub struct RawLine {
     pub offset: u64,
     pub bytes: Bytes,
+    /// Offset just past the line's delimiter: what an acknowledged line checkpoints.
+    pub end_offset: u64,
+    /// The code of the commit line that released this line, in commit-boundary mode.
+    pub commit_code: Option<Bytes>,
 }
 
 #[derive(Debug)]
@@ -84,6 +91,9 @@ pub struct FileWatcher {
     /// `file_position`, while its first lines are still too short to tell whether
     /// it is the same file. Reading waits until they can be.
     shrunk_to: Option<u64>,
+    /// Set when the file is read with commit boundaries. `file_position` is then the
+    /// released position: the end of the last line handed out or skipped.
+    commit: Option<CommitReader>,
     devno: u64,
     inode: u64,
     is_dead: bool,
@@ -220,6 +230,7 @@ impl FileWatcher {
             reader,
             file_position,
             shrunk_to: None,
+            commit: None,
             devno,
             inode: ino,
             is_dead: false,
@@ -270,6 +281,11 @@ impl FileWatcher {
                 Reader::Plain(reader)
             };
             self.shrunk_to = None;
+            if gzipped {
+                self.commit = None;
+            } else if let Some(commit) = &mut self.commit {
+                commit.last_size = None;
+            }
 
             self.devno = file_info.portable_dev();
             self.inode = file_info.portable_ino();
@@ -284,6 +300,14 @@ impl FileWatcher {
         self.read_retry_delay = EOF_READ_BACKOFF_MIN;
         self.path = path;
         Ok(())
+    }
+
+    /// Read this file with commit boundaries from now on, starting held at the current
+    /// position. A gzip file keeps its ordinary reading.
+    pub fn enable_commit(&mut self, boundary: &CommitBoundary) {
+        if matches!(self.reader, Reader::Plain(_)) {
+            self.commit = Some(CommitReader::new(boundary.clone(), self.file_position));
+        }
     }
 
     pub fn set_file_findable(&mut self, f: bool) {
@@ -469,6 +493,21 @@ impl FileWatcher {
             });
         }
 
+        if self.commit.is_some() {
+            if self.code_unit() == 1 {
+                return self.read_committed().await;
+            }
+            // Patterns match raw bytes, which a UTF-16 file does not offer.
+            warn!(
+                message = "Commit-boundary reading needs a byte-oriented encoding; reading this UTF-16 file line by line instead.",
+                path = ?self.path,
+            );
+            self.commit = None;
+            if let Reader::Plain(reader) = &mut self.reader {
+                reader.seek(SeekFrom::Start(self.file_position)).await?;
+            }
+        }
+
         let reader = self.reader.buf_read();
         let file_position = &mut self.file_position;
         let initial_position = *file_position;
@@ -490,6 +529,8 @@ impl FileWatcher {
                     raw_line: Some(RawLine {
                         offset: initial_position,
                         bytes: self.buf.split().freeze(),
+                        end_offset: self.file_position,
+                        commit_code: None,
                     }),
                     discarded_for_size_and_truncated,
                 })
@@ -516,6 +557,8 @@ impl FileWatcher {
                             raw_line: Some(RawLine {
                                 offset: initial_position,
                                 bytes: buf,
+                                end_offset: self.file_position,
+                                commit_code: None,
                             }),
                             discarded_for_size_and_truncated,
                         })
@@ -558,7 +601,8 @@ impl FileWatcher {
         let Reader::Plain(reader) = &mut self.reader else {
             return Ok(());
         };
-        if !self.reached_eof {
+        // Commit-boundary reading has its own guard.
+        if !self.reached_eof || self.commit.is_some() {
             return Ok(());
         }
         let size = reader.get_ref().metadata().await?.len();
@@ -605,6 +649,98 @@ impl FileWatcher {
         self.reached_eof = false;
         self.read_retry_delay = EOF_READ_BACKOFF_MIN;
         Ok(())
+    }
+
+    /// [`Self::read_line`] in commit-boundary mode: hands out released lines, and
+    /// scans the file again when one is due (see `commit` for what a scan releases).
+    ///
+    /// A file cut below the released position resumes after its last complete line
+    /// within the new size, with a warning, as an ordinary file does.
+    async fn read_committed(&mut self) -> io::Result<RawLineResult> {
+        let mut progressed = false;
+        if let (Some(commit), Reader::Plain(reader)) = (&mut self.commit, &mut self.reader)
+            && commit.queue.is_empty()
+        {
+            let file = reader.get_mut();
+            let size = file.metadata().await?.len();
+            if commit.scan_due(size, self.file_position) {
+                commit.last_size = Some(size);
+                commit.last_scan = Instant::now();
+                if size < self.file_position {
+                    let resume =
+                        last_line_end(file, size, &self.line_delimiter, self.max_line_bytes, 1)
+                            .await?;
+                    warn!(
+                        message = "File was cut below its released position; resuming after its last complete line. Lines written before this check may be lost.",
+                        path = ?self.path,
+                        released_position = self.file_position,
+                        size,
+                        resume_position = resume,
+                    );
+                    self.file_position = resume;
+                    commit.state = ScanState {
+                        hold: Hold::Holding,
+                        discarding: false,
+                    };
+                    commit.horizon_moved = Instant::now();
+                }
+                let horizon = self.file_position;
+                let len = (size - horizon).min(MAX_HELD_BYTES as u64);
+                file.seek(SeekFrom::Start(horizon)).await?;
+                let mut window = Vec::new();
+                file.take(len).read_to_end(&mut window).await?;
+                let outcome = scan(
+                    &window,
+                    horizon,
+                    commit.state,
+                    commit.horizon_moved.elapsed() >= commit.boundary.max_hold,
+                    &self.line_delimiter,
+                    self.max_line_bytes,
+                    commit.boundary.matcher.as_ref(),
+                );
+                commit.window_full = window.len() >= MAX_HELD_BYTES;
+                if outcome.horizon != horizon {
+                    commit.horizon_moved = Instant::now();
+                }
+                progressed = outcome.complete_end > commit.complete_end;
+                commit.complete_end = outcome.complete_end;
+                commit.state = outcome.state;
+                commit.queue.extend(outcome.released);
+                self.file_position = outcome.horizon;
+            }
+        }
+
+        let next = self
+            .commit
+            .as_mut()
+            .and_then(|commit| commit.queue.pop_front());
+        if let Some(line) = next {
+            self.track_read_success();
+            return Ok(RawLineResult {
+                raw_line: Some(RawLine {
+                    offset: line.start,
+                    bytes: line.text,
+                    end_offset: line.end,
+                    commit_code: line.code,
+                }),
+                discarded_for_size_and_truncated: Vec::new(),
+            });
+        }
+        // A scan that found new complete lines counts as a read even when it holds
+        // them, so the idle-read throttle does not delay their commit.
+        if progressed {
+            self.track_read_success();
+        }
+        if !self.file_findable() {
+            // Lines still held are dropped with the watcher; the checkpoint, which
+            // never passes the released position, lets a later reader hold them again.
+            self.set_dead();
+        }
+        self.track_read_eof();
+        Ok(RawLineResult {
+            raw_line: None,
+            discarded_for_size_and_truncated: Vec::new(),
+        })
     }
 
     /// Bytes per code unit of the decided encoding: a delimiter found at an odd offset

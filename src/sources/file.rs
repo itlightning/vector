@@ -14,7 +14,8 @@ use vector_lib::{
     config::{LegacyKey, LogNamespace},
     configurable::configurable_component,
     file_source::{
-        DetectViaKind, EncodingDetectOutcome, FileEncodingDetector, FileEncodingMode,
+        CommitBoundary, CommitMatcher, DetectViaKind, EncodingDetectOutcome, FileEncodingDetector,
+        FileEncodingMode, LineKind,
         file_server::{FileServer, Line, calculate_ignore_before},
         paths_provider::{Glob, MatchOptions},
     },
@@ -59,6 +60,8 @@ enum BuildError {
         indicator: String,
         source: regex::Error,
     },
+    #[snafu(display("commit_boundary {}", reason))]
+    InvalidCommitBoundary { reason: String },
 }
 
 /// Configuration for the `file` source.
@@ -230,6 +233,10 @@ pub struct FileConfig {
     pub encoding: Option<EncodingConfig>,
 
     #[configurable(derived)]
+    #[serde(default)]
+    pub commit_boundary: Option<CommitBoundaryConfig>,
+
+    #[configurable(derived)]
     #[serde(default, deserialize_with = "bool_or_struct")]
     acknowledgements: SourceAcknowledgementsConfig,
 
@@ -376,6 +383,88 @@ impl From<FingerprintConfig> for FingerprintStrategy {
     }
 }
 
+/// Reads the named files a transaction at a time, for a writer that appends each
+/// transaction's lines and then either keeps them, ending with a line that matches
+/// `commit_pattern`, or cuts the file back to where the transaction began.
+///
+/// Lines wait on disk until a commit or release line says they stay, so lines the
+/// writer cuts away are never read. Each line a commit line releases carries that
+/// line's `commit_pattern` capture group 1 as `file_commit_code`.
+#[configurable_component]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommitBoundaryConfig {
+    /// Base names of the files read this way, matched when a file is first watched.
+    #[configurable(metadata(docs::examples = "agent.log"))]
+    pub file_names: Vec<String>,
+
+    /// Regex matching the last line of a kept transaction. Capture group 1, when the
+    /// pattern has one, is the code stamped on each line of the transaction.
+    #[configurable(metadata(docs::examples = "transaction ended: (\\d+)$"))]
+    pub commit_pattern: String,
+
+    /// Regex matching a line after which the rest of the transaction is kept and
+    /// streams as written.
+    pub release_pattern: String,
+
+    /// Longest lines are held without a commit or release line before they are
+    /// shipped anyway.
+    #[configurable(metadata(docs::type_unit = "seconds"))]
+    pub max_hold_secs: u64,
+}
+
+impl CommitBoundaryConfig {
+    fn build(&self) -> Result<CommitBoundary, BuildError> {
+        let invalid = |reason: String| BuildError::InvalidCommitBoundary { reason };
+        if self.file_names.is_empty() {
+            return Err(invalid(
+                "file_names must name at least one file".to_string(),
+            ));
+        }
+        if self.max_hold_secs == 0 {
+            return Err(invalid("max_hold_secs must be at least 1".to_string()));
+        }
+        let compile = |key: &str, pattern: &str| {
+            Regex::new(pattern)
+                .map_err(|error| invalid(format!("{key} is not a valid regex: {error}")))
+        };
+        let commit = compile("commit_pattern", &self.commit_pattern)?;
+        // `captures_len` counts the implicit whole-match group.
+        if commit.captures_len() > 2 {
+            return Err(invalid(
+                "commit_pattern may have at most one capture group".to_string(),
+            ));
+        }
+        let release = compile("release_pattern", &self.release_pattern)?;
+        Ok(CommitBoundary {
+            file_names: self.file_names.clone(),
+            matcher: std::sync::Arc::new(RegexCommitMatcher { commit, release }),
+            max_hold: Duration::from_secs(self.max_hold_secs),
+        })
+    }
+}
+
+struct RegexCommitMatcher {
+    commit: Regex,
+    release: Regex,
+}
+
+impl CommitMatcher for RegexCommitMatcher {
+    fn classify(&self, line: &[u8]) -> LineKind {
+        if let Some(captures) = self.commit.captures(line) {
+            LineKind::Commit(
+                captures
+                    .get(1)
+                    .map(|code| Bytes::copy_from_slice(code.as_bytes())),
+            )
+        } else if self.release.is_match(line) {
+            LineKind::Release
+        } else {
+            LineKind::Other
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct FinalizerEntry {
     pub(crate) file_id: FileFingerprint,
@@ -407,6 +496,7 @@ impl Default for FileConfig {
             remove_after_secs: None,
             line_delimiter: default_line_delimiter(),
             encoding: None,
+            commit_boundary: None,
             acknowledgements: Default::default(),
             log_namespace: None,
             internal_metrics: Default::default(),
@@ -442,6 +532,10 @@ impl SourceConfig for FileConfig {
             if let Some(ref indicator) = self.message_start_indicator {
                 Regex::new(indicator)
                     .with_context(|_| InvalidMessageStartIndicatorSnafu { indicator })?;
+            }
+
+            if let Some(ref commit_boundary) = self.commit_boundary {
+                commit_boundary.build()?;
             }
         }
 
@@ -508,6 +602,17 @@ impl SourceConfig for FileConfig {
                 Kind::bytes(),
                 None,
             );
+        let schema_definition = if self.commit_boundary.is_some() {
+            schema_definition.with_source_metadata(
+                Self::NAME,
+                Some(LegacyKey::Overwrite(owned_value_path!(COMMIT_CODE_KEY))),
+                &owned_value_path!(COMMIT_CODE_KEY),
+                Kind::bytes().or_undefined(),
+                None,
+            )
+        } else {
+            schema_definition
+        };
 
         vec![SourceOutput::new_maybe_logs(
             DataType::Log,
@@ -647,6 +752,10 @@ pub fn file_source(
         include_patterns,
         status_path,
         status_interval: config.status_interval,
+        commit_boundary: config
+            .commit_boundary
+            .as_ref()
+            .map(|commit_boundary| commit_boundary.build().expect("validated in build")),
     };
 
     let event_metadata = EventMetadata {
@@ -757,6 +866,7 @@ pub fn file_source(
                 line.text,
                 line.start_offset,
                 &line.filename,
+                line.commit_code,
                 &event_metadata,
                 log_namespace,
                 include_file_metric_tag,
@@ -850,23 +960,30 @@ fn wrap_with_line_agg(
                         line.start_offset,
                         line.end_offset,
                         line.encoding,
+                        line.commit_code,
                     ),
                 )
             }),
             logic,
         )
         .map(
-            |(filename, text, (file_id, start_offset, initial_end, encoding), lastline_context)| {
+            |(
+                filename,
+                text,
+                (file_id, start_offset, initial_end, encoding, commit_code),
+                lastline_context,
+            )| {
                 Line {
                     text,
                     filename,
                     file_id,
                     start_offset,
                     end_offset: lastline_context
-                        .map_or(initial_end, |(_, _, lastline_end_offset, _)| {
+                        .map_or(initial_end, |(_, _, lastline_end_offset, _, _)| {
                             lastline_end_offset
                         }),
                     encoding,
+                    commit_code,
                 }
             },
         ),
@@ -961,10 +1078,15 @@ struct EventMetadata {
     offset_key: Option<OwnedValuePath>,
 }
 
+/// Where a commit-boundary file's lines carry the code of the commit line that
+/// released them. Fixed, so a configuration cannot point it at another field.
+const COMMIT_CODE_KEY: &str = "file_commit_code";
+
 fn create_event(
     line: Bytes,
     offset: u64,
     file: &str,
+    commit_code: Option<Bytes>,
     meta: &EventMetadata,
     log_namespace: LogNamespace,
     include_file_metric_tag: bool,
@@ -1014,6 +1136,16 @@ fn create_event(
         path!("path"),
         file,
     );
+
+    if let Some(code) = commit_code {
+        log_namespace.insert_source_metadata(
+            FileConfig::NAME,
+            &mut event,
+            Some(LegacyKey::Overwrite(path!(COMMIT_CODE_KEY))),
+            path!(COMMIT_CODE_KEY),
+            code,
+        );
+    }
 
     emit!(FileEventsReceived {
         count: 1,
@@ -1274,7 +1406,7 @@ mod tests {
             file_key: Some(owned_value_path!("file")),
             offset_key: Some(owned_value_path!("offset")),
         };
-        let log = create_event(line, offset, file, &meta, LogNamespace::Legacy, false);
+        let log = create_event(line, offset, file, None, &meta, LogNamespace::Legacy, false);
 
         assert_eq!(log["file"], "some_file.rs".into());
         assert_eq!(log["host"], "Some.Machine".into());
@@ -1296,7 +1428,7 @@ mod tests {
             file_key: Some(owned_value_path!("file_path")),
             offset_key: Some(owned_value_path!("off")),
         };
-        let log = create_event(line, offset, file, &meta, LogNamespace::Legacy, false);
+        let log = create_event(line, offset, file, None, &meta, LogNamespace::Legacy, false);
 
         assert_eq!(log["file_path"], "some_file.rs".into());
         assert_eq!(log["hostname"], "Some.Machine".into());
@@ -1318,7 +1450,7 @@ mod tests {
             file_key: Some(owned_value_path!("ignored")),
             offset_key: Some(owned_value_path!("ignored")),
         };
-        let log = create_event(line, offset, file, &meta, LogNamespace::Vector, false);
+        let log = create_event(line, offset, file, None, &meta, LogNamespace::Vector, false);
 
         assert_eq!(log.value(), &value!("hello world"));
 
@@ -1550,6 +1682,205 @@ mod tests {
             extract_messages_string(received),
             ["head", "a 0", "a 1", "a 2", "a 3", "a 4", "ab", "c 0"]
         );
+    }
+
+    fn commit_boundary_config(dir: &tempfile::TempDir, max_hold_secs: u64) -> file::FileConfig {
+        file::FileConfig {
+            include: vec![dir.path().join("*")],
+            commit_boundary: Some(file::CommitBoundaryConfig {
+                file_names: vec!["file".to_string()],
+                commit_pattern: "^C (-?\\d+)$".to_string(),
+                release_pattern: "^R$".to_string(),
+                max_hold_secs,
+            }),
+            ..test_default_file_config(&dir)
+        }
+    }
+
+    /// Each shipped line as (message, `file_commit_code`).
+    fn messages_and_codes(received: Vec<Event>) -> Vec<(String, Option<String>)> {
+        received
+            .into_iter()
+            .map(Event::into_log)
+            .map(|log| {
+                (
+                    log.get_message().unwrap().to_string_lossy().into_owned(),
+                    log.value()
+                        .get(path!("file_commit_code"))
+                        .map(|code| code.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    fn shipped(message: &str, code: Option<&str>) -> (String, Option<String>) {
+        (message.to_string(), code.map(str::to_string))
+    }
+
+    /// A writer that appends each transaction through one handle and either keeps it
+    /// with a commit line or cuts the file back to the transaction's start and writes
+    /// a `-1` commit line: only kept lines ship, each stamped with its commit code, and
+    /// a released transaction streams.
+    #[tokio::test]
+    async fn commit_boundary_ships_only_kept_transactions() {
+        let dir = tempdir().unwrap();
+        let config = commit_boundary_config(&dir, 900);
+        let path = dir.path().join("file");
+        let event_count = Arc::new(AtomicUsize::new(0));
+        let received = run_file_source(
+            &config,
+            true,
+            Acks,
+            LogNamespace::Legacy,
+            Some(Arc::clone(&event_count)),
+            async {
+                let mut file = File::create(&path).unwrap();
+                write!(&mut file, "L1\nL2\nC 0\n").unwrap();
+                let kept_end = file.stream_position().unwrap();
+                // Discarded, whenever the reader happens to look at it.
+                write!(&mut file, "M1\nM2\n").unwrap();
+                file.flush().unwrap();
+                sleep_500_millis().await;
+                file.set_len(kept_end).unwrap();
+                file.seek(std::io::SeekFrom::Start(kept_end)).unwrap();
+                write!(&mut file, "C -1\nN1\nR\nN2\nC 4\nheld\n").unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(Arc::clone(&event_count), |n| n >= 8, 5_000).await;
+                // Nothing else is released: "held" waits for its transaction's end.
+                sleep_500_millis().await;
+            },
+        )
+        .await;
+
+        assert_eq!(
+            messages_and_codes(received),
+            [
+                shipped("L1", Some("0")),
+                shipped("L2", Some("0")),
+                shipped("C 0", Some("0")),
+                shipped("C -1", Some("-1")),
+                shipped("N1", None),
+                shipped("R", None),
+                shipped("N2", None),
+                shipped("C 4", Some("4")),
+            ]
+        );
+    }
+
+    /// Held lines with no boundary ship unstamped once the hold limit passes.
+    #[tokio::test]
+    async fn commit_boundary_releases_a_hold_past_its_limit() {
+        let dir = tempdir().unwrap();
+        let config = commit_boundary_config(&dir, 1);
+        let path = dir.path().join("file");
+        let event_count = Arc::new(AtomicUsize::new(0));
+        let received = run_file_source(
+            &config,
+            true,
+            NoAcks,
+            LogNamespace::Legacy,
+            Some(Arc::clone(&event_count)),
+            async {
+                let mut file = File::create(&path).unwrap();
+                write!(&mut file, "a\nb\n").unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(Arc::clone(&event_count), |n| n >= 2, 10_000)
+                    .await;
+            },
+        )
+        .await;
+
+        assert_eq!(
+            messages_and_codes(received),
+            [shipped("a", None), shipped("b", None)]
+        );
+    }
+
+    /// A commit-boundary file cut below its released position resumes after its last
+    /// complete line within the new size.
+    #[tokio::test]
+    async fn commit_boundary_resumes_after_a_cut_below_the_released_position() {
+        let dir = tempdir().unwrap();
+        let config = commit_boundary_config(&dir, 900);
+        let path = dir.path().join("file");
+        let event_count = Arc::new(AtomicUsize::new(0));
+        let received = run_file_source(
+            &config,
+            true,
+            NoAcks,
+            LogNamespace::Legacy,
+            Some(Arc::clone(&event_count)),
+            async {
+                let mut file = File::create(&path).unwrap();
+                // Released through 13 bytes.
+                write!(&mut file, "L\nC 1\nX\nC 2\n").unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(Arc::clone(&event_count), |n| n >= 4, 5_000).await;
+                // Cut to "L\n", keeping the first line (an emptied file is not
+                // fingerprintable, so discovery would stop following it). Lines written
+                // between a cut and the reader's next look are lost by design; an idle
+                // reader looks at least every 2.3 s.
+                file.set_len(2).unwrap();
+                file.seek(std::io::SeekFrom::Start(2)).unwrap();
+                sleep(Duration::from_millis(3_000)).await;
+                write!(&mut file, "Y\nC 3\n").unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(Arc::clone(&event_count), |n| n >= 6, 5_000).await;
+            },
+        )
+        .await;
+
+        assert_eq!(
+            messages_and_codes(received),
+            [
+                shipped("L", Some("1")),
+                shipped("C 1", Some("1")),
+                shipped("X", Some("2")),
+                shipped("C 2", Some("2")),
+                shipped("Y", Some("3")),
+                shipped("C 3", Some("3")),
+            ]
+        );
+    }
+
+    #[test]
+    fn commit_boundary_config_is_validated() {
+        let config =
+            |commit: &str, release: &str, names: &[&str], hold: u64| file::CommitBoundaryConfig {
+                file_names: names.iter().map(|n| n.to_string()).collect(),
+                commit_pattern: commit.to_string(),
+                release_pattern: release.to_string(),
+                max_hold_secs: hold,
+            };
+        assert!(config("C (\\d+)", "R", &["a.log"], 900).build().is_ok());
+        assert!(config("C", "R", &["a.log"], 900).build().is_ok());
+        for (bad, why) in [
+            (
+                config("C (\\d+) (x)", "R", &["a.log"], 900),
+                "capture group",
+            ),
+            (config("(", "R", &["a.log"], 900), "commit_pattern"),
+            (config("C", "(", &["a.log"], 900), "release_pattern"),
+            (config("C", "R", &[], 900), "file_names"),
+            (config("C", "R", &["a.log"], 0), "max_hold_secs"),
+        ] {
+            let error = bad.build().err().expect("must be refused").to_string();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
+    fn commit_boundary_rejects_unknown_keys() {
+        let parsed: Result<FileConfig, _> = serde_yaml::from_str(indoc! {r#"
+            include: [ "/var/log/**/*.log" ]
+            commit_boundary:
+              file_names: [ "a.log" ]
+              commit_pattern: "C"
+              release_pattern: "R"
+              max_hold_secs: 900
+              extra: 1
+        "#});
+        assert!(parsed.is_err());
     }
 
     #[tokio::test]

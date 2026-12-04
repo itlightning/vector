@@ -362,6 +362,7 @@ fn watcher_for_timing() -> FileWatcher {
         reader: super::Reader::Other(Box::new(null_reader())),
         file_position: 0,
         shrunk_to: None,
+        commit: None,
         devno: 0,
         inode: 0,
         is_dead: false,
