@@ -171,30 +171,58 @@ impl Fingerprinter {
 
     /// Returns the `FileFingerprint` of a file, depending on `Fingerprinter::strategy`
     pub(crate) async fn fingerprint(&mut self, path: &Path) -> Result<FileFingerprint> {
-        use FileFingerprint::*;
-
         match self.strategy {
             FingerprintStrategy::DevInode => {
-                let file_handle = File::open(path).await?;
-                let file_info = file_handle.file_info().await?;
-                let dev = file_info.portable_dev();
-                let ino = file_info.portable_ino();
-                Ok(DevInode(dev, ino))
+                let mut file_handle = File::open(path).await?;
+                self.fingerprint_handle(&mut file_handle).await
             }
             FingerprintStrategy::FirstLinesChecksum {
                 ignored_header_bytes,
                 lines,
             } => {
-                let buffer = self.buffer.resize_slice_mut(self.max_line_length);
                 let mut fp = File::open(path).await?;
-                let mut reader = UncompressedReaderImpl::reader(&mut fp).await?;
-
-                skip_first_n_bytes(&mut reader, ignored_header_bytes).await?;
-                let bytes_read = fingerprinter_read_until(reader, b'\n', lines, buffer).await?;
-                let fingerprint = FINGERPRINT_CRC.checksum(&buffer[..bytes_read]);
-                Ok(FirstLinesChecksum(fingerprint))
+                let reader = UncompressedReaderImpl::reader(&mut fp).await?;
+                self.first_lines_checksum(reader, ignored_header_bytes, lines)
+                    .await
             }
         }
+    }
+
+    /// [`Self::fingerprint`] of a plain (uncompressed) file read through a handle the
+    /// caller already holds, so the answer is about that file even when its path now
+    /// names another. Leaves the handle's position unspecified.
+    pub async fn fingerprint_handle(&mut self, file: &mut File) -> Result<FileFingerprint> {
+        match self.strategy {
+            FingerprintStrategy::DevInode => {
+                let file_info = file.file_info().await?;
+                Ok(FileFingerprint::DevInode(
+                    file_info.portable_dev(),
+                    file_info.portable_ino(),
+                ))
+            }
+            FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes,
+                lines,
+            } => {
+                file.seek(SeekFrom::Start(0)).await?;
+                self.first_lines_checksum(BufReader::new(file), ignored_header_bytes, lines)
+                    .await
+            }
+        }
+    }
+
+    async fn first_lines_checksum<R: AsyncBufRead + Unpin + Send>(
+        &mut self,
+        mut reader: R,
+        ignored_header_bytes: usize,
+        lines: usize,
+    ) -> Result<FileFingerprint> {
+        let buffer = self.buffer.resize_slice_mut(self.max_line_length);
+        skip_first_n_bytes(&mut reader, ignored_header_bytes).await?;
+        let bytes_read = fingerprinter_read_until(reader, b'\n', lines, buffer).await?;
+        Ok(FileFingerprint::FirstLinesChecksum(
+            FINGERPRINT_CRC.checksum(&buffer[..bytes_read]),
+        ))
     }
 
     pub async fn fingerprint_or_emit(

@@ -1,5 +1,6 @@
 mod experiment;
 mod experiment_no_truncations;
+mod truncation;
 
 use std::{path::PathBuf, str, thread};
 
@@ -358,8 +359,9 @@ fn watcher_for_timing() -> FileWatcher {
     FileWatcher {
         path: PathBuf::new(),
         findable: true,
-        reader: Box::new(null_reader()),
+        reader: super::Reader::Other(Box::new(null_reader())),
         file_position: 0,
+        shrunk_to: None,
         devno: 0,
         inode: 0,
         is_dead: false,

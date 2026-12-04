@@ -19,8 +19,8 @@ use vector_lib::{
         paths_provider::{Glob, MatchOptions},
     },
     file_source_common::{
-        Checkpointer, FileFingerprint, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
-        StatusWriter,
+        Checkpointer, FileFingerprint, FingerprintStrategy, Fingerprinter, ReadFrom,
+        ReadFromConfig, StatusWriter,
     },
     finalizer::OrderedFinalizer,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
@@ -1503,6 +1503,53 @@ mod tests {
                 pre_trunc = false;
             }
         }
+    }
+
+    /// A writer that cuts its file below the read position and keeps appending
+    /// through the same handle, keeping the first line: reading resumes after the
+    /// last complete line within the cut, with no fragment and nothing read twice.
+    #[tokio::test]
+    async fn file_cut_in_place_resumes_after_last_complete_line() {
+        let dir = tempdir().unwrap();
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            ..test_default_file_config(&dir)
+        };
+        let path = dir.path().join("file");
+        let event_count = Arc::new(AtomicUsize::new(0));
+        let received = run_file_source(
+            &config,
+            true,
+            NoAcks,
+            LogNamespace::Legacy,
+            Some(Arc::clone(&event_count)),
+            async {
+                let mut file = File::create(&path).unwrap();
+                // 25 bytes: "head\n" then five 4-byte lines.
+                write!(&mut file, "head\na 0\na 1\na 2\na 3\na 4\n").unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(Arc::clone(&event_count), |n| n >= 6, 5_000).await;
+
+                // Cut to 18 bytes, inside "a 3", and let the reader see the cut before
+                // the writer goes on: lines written between a cut and the next poll
+                // are lost by design. An idle reader polls at least every 2.3 s (the
+                // server's 2,048 ms backoff cap plus the 250 ms EOF retry cap).
+                file.set_len(18).unwrap();
+                file.seek(std::io::SeekFrom::Start(18)).unwrap();
+                sleep(Duration::from_millis(3_000)).await;
+                // Finish the cut line differently, keeping the file shorter than the
+                // old read position.
+                write!(&mut file, "b\nc 0\n").unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(Arc::clone(&event_count), |n| n >= 8, 5_000).await;
+            },
+        )
+        .await;
+
+        assert_eq!(
+            extract_messages_string(received),
+            ["head", "a 0", "a 1", "a 2", "a 3", "a 4", "ab", "c 0"]
+        );
     }
 
     #[tokio::test]

@@ -405,6 +405,12 @@ where
                         break;
                     }
                 }
+                if let Err(error) = watcher
+                    .check_truncation(&mut self.fingerprinter, file_id)
+                    .await
+                {
+                    self.emitter.emit_file_watch_error(&watcher.path, error);
+                }
                 stats.record("reading", start.elapsed());
 
                 if bytes_read > 0 {
