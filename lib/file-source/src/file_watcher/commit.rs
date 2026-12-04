@@ -48,6 +48,17 @@ pub struct CommitBoundary {
     pub max_hold: Duration,
 }
 
+impl CommitBoundary {
+    /// Whether `file_name` is one of [`Self::file_names`], ignoring case: on Windows
+    /// `Agent.log` and `agent.log` are one file.
+    pub fn names(&self, file_name: &str) -> bool {
+        let file_name = file_name.to_lowercase();
+        self.file_names
+            .iter()
+            .any(|name| name.to_lowercase() == file_name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Hold {
     /// Lines past the horizon wait for a commit or release line.
@@ -292,6 +303,18 @@ mod tests {
 
     fn line(text: &str, code: Option<&str>) -> (String, Option<String>) {
         (text.to_string(), code.map(str::to_string))
+    }
+
+    #[test]
+    fn file_names_match_ignoring_case() {
+        let boundary = CommitBoundary {
+            file_names: vec!["Agent.LOG".to_string()],
+            matcher: Arc::new(Prefix),
+            max_hold: Duration::from_secs(900),
+        };
+        assert!(boundary.names("agent.log"));
+        assert!(boundary.names("AGENT.LOG"));
+        assert!(!boundary.names("agent.0.log"));
     }
 
     #[test]

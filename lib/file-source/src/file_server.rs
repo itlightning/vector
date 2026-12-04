@@ -688,7 +688,7 @@ where
                     && path
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| boundary.file_names.iter().any(|f| f == name))
+                        .is_some_and(|name| boundary.names(name))
                 {
                     watcher.enable_commit(boundary);
                 }

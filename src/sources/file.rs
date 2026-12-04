@@ -1688,7 +1688,8 @@ mod tests {
         file::FileConfig {
             include: vec![dir.path().join("*")],
             commit_boundary: Some(file::CommitBoundaryConfig {
-                file_names: vec!["file".to_string()],
+                // The file is `file`: names match ignoring case.
+                file_names: vec!["FILE".to_string()],
                 commit_pattern: "^C (-?\\d+)$".to_string(),
                 release_pattern: "^R$".to_string(),
                 max_hold_secs,
