@@ -11,8 +11,8 @@ use super::{
     AddCertToStoreSnafu, AddExtraChainCertSnafu, CaStackPushSnafu, CreateAcceptorSnafu,
     EncodeAlpnProtocolsSnafu, FileOpenFailedSnafu, FileReadFailedSnafu, InvalidCipherListSnafu,
     MaybeTls, NewCaStackSnafu, NewStoreBuilderSnafu, ParsePkcs12Snafu, PrivateKeyParseSnafu,
-    Result, SetAlpnProtocolsSnafu, SetCertificateSnafu, SetPrivateKeySnafu, SetTlsVersionSnafu,
-    SetVerifyCertSnafu, TlsError, X509ParseSnafu,
+    Result, SetAlpnProtocolsSnafu, SetCertificateSnafu, SetGroupsSnafu, SetPrivateKeySnafu,
+    SetTlsVersionSnafu, SetVerifyCertSnafu, TlsError, X509ParseSnafu,
 };
 use cfg_if::cfg_if;
 use lookup::lookup_v2::OptionalValuePath;
@@ -268,6 +268,20 @@ pub struct TlsConfig {
     /// what their TLS implementation already guarantees.
     #[configurable(metadata(docs::human_name = "Maximum TLS Version"))]
     pub max_version: Option<TlsVersion>,
+
+    /// Key exchange groups to offer, in order of preference, by their OpenSSL names.
+    ///
+    /// If unset, OpenSSL's default list applies. Each entry must be a single group name made of
+    /// letters, digits, and `_`: list syntax (`?`, `*`, `/`, `-`, `:`) and the `DEFAULT` keyword
+    /// are rejected. An empty list, a malformed entry, or a name OpenSSL does not know makes
+    /// Vector fail to start instead of falling back to other groups.
+    ///
+    /// The list governs TLS v1.3 key exchange and the elliptic curves of TLS v1.2. A TLS v1.2
+    /// peer can still agree on a classical finite-field exchange, so set `min_version: TLSv1.3`
+    /// as well to require one of the listed groups.
+    #[configurable(metadata(docs::examples = "X25519MLKEM768"))]
+    #[configurable(metadata(docs::human_name = "Key Exchange Groups"))]
+    pub groups: Option<Vec<String>>,
 }
 
 impl TlsConfig {
@@ -292,6 +306,7 @@ pub struct TlsSettings {
     server_name: Option<String>,
     min_version: Option<TlsVersion>,
     max_version: Option<TlsVersion>,
+    groups: Option<String>,
 }
 
 /// Identity store in PEM format
@@ -342,11 +357,16 @@ impl TlsSettings {
             server_name: options.server_name.clone(),
             min_version: options.min_version,
             max_version: options.max_version,
+            groups: options.parse_groups()?,
         };
 
         // Fail at construction, not on the first connection attempt, if the window is empty.
         if settings.min_version.is_some() || settings.max_version.is_some() {
             settings.apply_protocol_versions(&mut host_context()?, for_server)?;
+        }
+        // Likewise for a group name this OpenSSL does not know.
+        if settings.groups.is_some() {
+            settings.apply_groups(&mut host_context()?)?;
         }
 
         Ok(settings)
@@ -441,12 +461,21 @@ impl TlsSettings {
         Ok(())
     }
 
+    /// Restricts key exchange to the configured groups, if any.
+    fn apply_groups(&self, context: &mut SslContextBuilder) -> Result<()> {
+        if let Some(groups) = &self.groups {
+            context.set_groups_list(groups).context(SetGroupsSnafu)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_context_base(
         &self,
         context: &mut SslContextBuilder,
         for_server: bool,
     ) -> Result<()> {
         self.apply_protocol_versions(context, for_server)?;
+        self.apply_groups(context)?;
         context.set_verify(if self.verify_certificate {
             SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT
         } else {
@@ -651,6 +680,27 @@ impl TlsConfig {
     /// The input must be in ALPN "wire format".
     ///
     /// It consists of a sequence of supported protocol names prefixed by their byte length.
+    /// The configured groups as one OpenSSL group list, each entry checked to be a plain name so
+    /// that no list syntax (such as `?`, which skips unknown names) can loosen the restriction.
+    fn parse_groups(&self) -> Result<Option<String>> {
+        let Some(groups) = &self.groups else {
+            return Ok(None);
+        };
+        if groups.is_empty() {
+            return Err(TlsError::EmptyGroups);
+        }
+        for name in groups {
+            let plain = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !plain || name.eq_ignore_ascii_case("DEFAULT") {
+                return Err(TlsError::InvalidGroupName { name: name.clone() });
+            }
+        }
+        Ok(Some(groups.join(":")))
+    }
+
     fn parse_alpn_protocols(&self) -> Result<Option<Vec<u8>>> {
         match &self.alpn_protocols {
             None => Ok(None),
@@ -838,6 +888,8 @@ impl MaybeTlsSettings {
                     || config.options.max_version.is_some()
                 {
                     Err(TlsError::ProtocolVersionWithoutTls)
+                } else if config.options.groups.is_some() {
+                    Err(TlsError::GroupsWithoutTls)
                 } else {
                     Ok(Self::Raw(())) // Explicitly disabled, still no TLS settings
                 }
@@ -1291,52 +1343,49 @@ mod test {
         );
     }
 
-    // A server pinned to TLS v1.2 must accept a TLS v1.2 client and reject a TLS v1.3-only one.
-    #[tokio::test]
-    async fn min_version_is_enforced_during_the_handshake() {
-        use std::{net::SocketAddr, pin::Pin};
+    /// Handshakes as a client built from `client` and returns the negotiated version.
+    async fn connect(
+        client: &TlsConfig,
+        addr: std::net::SocketAddr,
+    ) -> std::result::Result<String, String> {
+        let settings = TlsSettings::from_options(Some(client)).map_err(|e| e.to_string())?;
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        settings
+            .apply_context(&mut builder)
+            .map_err(|e| e.to_string())?;
+        let ssl = builder
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .map_err(|e| e.to_string())?;
+        let mut stream = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+        std::pin::Pin::new(&mut stream)
+            .connect()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(stream.ssl().version_str().to_string())
+    }
 
-        async fn connect(
-            client: &TlsConfig,
-            addr: SocketAddr,
-        ) -> std::result::Result<String, String> {
-            let settings = TlsSettings::from_options(Some(client)).map_err(|e| e.to_string())?;
-            let tcp = tokio::net::TcpStream::connect(addr)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-            settings
-                .apply_context(&mut builder)
-                .map_err(|e| e.to_string())?;
-            let ssl = builder
-                .build()
-                .configure()
-                .unwrap()
-                .into_ssl("localhost")
-                .map_err(|e| e.to_string())?;
-            let mut stream = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
-            Pin::new(&mut stream)
-                .connect()
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(stream.ssl().version_str().to_string())
-        }
-
+    /// Starts a test server with `options` on top of the test identity; returns its address and
+    /// the task to abort.
+    async fn serve(options: TlsConfig) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let server_settings = MaybeTlsSettings::from_config(
             Some(&TlsEnableableConfig {
                 enabled: Some(true),
                 options: TlsConfig {
                     crt_file: Some(TEST_PEM_CRT_PATH.into()),
                     key_file: Some(TEST_PEM_KEY_PATH.into()),
-                    min_version: Some(TlsVersion::Tls12),
-                    max_version: Some(TlsVersion::Tls12),
-                    ..Default::default()
+                    ..options
                 },
             }),
             true,
         )
         .unwrap();
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut listener = server_settings.bind(&addr).await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1344,11 +1393,30 @@ mod test {
                 stream.handshake().await.ok();
             }
         });
+        (local_addr, server)
+    }
 
-        let client = TlsConfig {
+    fn test_client() -> TlsConfig {
+        TlsConfig {
             ca_file: Some(TEST_PEM_INTERMEDIATE_CA_PATH.into()),
             ..Default::default()
-        };
+        }
+    }
+
+    fn groups(names: &[&str]) -> Option<Vec<String>> {
+        Some(names.iter().map(|name| (*name).to_string()).collect())
+    }
+
+    // A server pinned to TLS v1.2 must accept a TLS v1.2 client and reject a TLS v1.3-only one.
+    #[tokio::test]
+    async fn min_version_is_enforced_during_the_handshake() {
+        let (local_addr, server) = serve(TlsConfig {
+            min_version: Some(TlsVersion::Tls12),
+            max_version: Some(TlsVersion::Tls12),
+            ..Default::default()
+        })
+        .await;
+        let client = test_client();
 
         // A client that can speak TLS v1.2 negotiates exactly that, and nothing newer.
         let version = connect(&client, local_addr)
@@ -1372,6 +1440,142 @@ mod test {
         );
 
         server.abort();
+    }
+
+    // A client limited to the post-quantum hybrid reaches a server that offers it, and refuses a
+    // TLS v1.3 server that only has a classical group instead of falling back to it.
+    #[tokio::test]
+    async fn groups_are_enforced_during_the_handshake() {
+        let pq_only = TlsConfig {
+            min_version: Some(TlsVersion::Tls13),
+            groups: groups(&["X25519MLKEM768"]),
+            ..test_client()
+        };
+
+        let (hybrid_addr, hybrid) = serve(TlsConfig {
+            min_version: Some(TlsVersion::Tls13),
+            groups: groups(&["X25519MLKEM768", "X25519"]),
+            ..Default::default()
+        })
+        .await;
+        let version = connect(&pq_only, hybrid_addr)
+            .await
+            .expect("a shared hybrid group should negotiate");
+        assert_eq!(version, "TLSv1.3");
+        hybrid.abort();
+
+        let (classical_addr, classical) = serve(TlsConfig {
+            min_version: Some(TlsVersion::Tls13),
+            groups: groups(&["X25519"]),
+            ..Default::default()
+        })
+        .await;
+        // Control: without the restriction the same client reaches the classical server.
+        connect(&test_client(), classical_addr)
+            .await
+            .expect("an unrestricted client should negotiate X25519");
+        let error = connect(&pq_only, classical_addr)
+            .await
+            .expect_err("a client restricted to the hybrid must not fall back to X25519");
+        assert!(
+            error.contains("handshake failure") || error.contains("alert"),
+            "expected a handshake failure, got: {error}"
+        );
+        classical.abort();
+    }
+
+    #[test]
+    fn known_groups_are_accepted_and_joined() {
+        let settings = TlsSettings::from_options(Some(&TlsConfig {
+            groups: groups(&["X25519MLKEM768", "X25519", "secp256r1"]),
+            ..Default::default()
+        }))
+        .expect("known group names should be accepted");
+        assert_eq!(
+            settings.groups.as_deref(),
+            Some("X25519MLKEM768:X25519:secp256r1")
+        );
+    }
+
+    #[test]
+    fn unset_groups_leave_the_default_list() {
+        let settings = TlsSettings::from_options(Some(&TlsConfig::default())).unwrap();
+        assert_eq!(settings.groups, None);
+    }
+
+    #[test]
+    fn empty_group_list_is_rejected() {
+        let error = TlsSettings::from_options(Some(&TlsConfig {
+            groups: Some(Vec::new()),
+            ..Default::default()
+        }))
+        .expect_err("an empty group list must be rejected");
+        assert!(
+            matches!(error, TlsError::EmptyGroups),
+            "unexpected error: {error}"
+        );
+    }
+
+    // Each of these would let OpenSSL skip, reorder, or widen the list instead of failing.
+    #[test]
+    fn group_list_syntax_is_rejected() {
+        for entry in [
+            "",
+            "?X25519MLKEM768",
+            "*X25519MLKEM768",
+            "X25519MLKEM768/X25519",
+            "-X25519",
+            "X25519MLKEM768:X25519",
+            "DEFAULT",
+            "default",
+            " X25519MLKEM768",
+        ] {
+            let error = TlsSettings::from_options(Some(&TlsConfig {
+                groups: groups(&["X25519MLKEM768", entry]),
+                ..Default::default()
+            }))
+            .expect_err("list syntax in a group entry must be rejected");
+            assert!(
+                matches!(&error, TlsError::InvalidGroupName { name } if name == entry),
+                "unexpected error for {entry:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_group_is_rejected_at_construction() {
+        let error = TlsSettings::from_options(Some(&TlsConfig {
+            groups: groups(&["X25519MLKEM768", "X25519MLKEM769"]),
+            ..Default::default()
+        }))
+        .expect_err("an unknown group name must fail before any connection");
+        assert!(
+            matches!(error, TlsError::SetGroups { .. }),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn from_config_requires_tls_enabled_for_groups() {
+        let restricted = |enabled| TlsEnableableConfig {
+            enabled,
+            options: TlsConfig {
+                groups: groups(&["X25519MLKEM768"]),
+                ..Default::default()
+            },
+        };
+
+        for enabled in [None, Some(false)] {
+            let error = MaybeTlsSettings::from_config(Some(&restricted(enabled)), false)
+                .expect_err("groups without `tls.enabled: true` must be rejected");
+            assert!(
+                matches!(error, TlsError::GroupsWithoutTls),
+                "unexpected error: {error}"
+            );
+        }
+
+        MaybeTlsSettings::from_config(Some(&restricted(Some(true))), false)
+            .expect("groups with `tls.enabled: true` should be accepted");
     }
 
     #[test]

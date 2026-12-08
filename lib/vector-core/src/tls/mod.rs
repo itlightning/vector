@@ -156,6 +156,21 @@ pub enum TlsError {
         lowest: TlsVersion,
         highest: TlsVersion,
     },
+    #[snafu(display("`tls.groups` must name at least one group, or be left unset."))]
+    EmptyGroups,
+    #[snafu(display(
+        "`tls.groups` entry {:?} is not a single group name. Each entry must be an OpenSSL group \
+         name made of letters, digits, and `_`; list syntax and `DEFAULT` are not accepted.",
+        name
+    ))]
+    InvalidGroupName { name: String },
+    #[snafu(display("Error setting the TLS key exchange groups: {}", source))]
+    SetGroups { source: ErrorStack },
+    #[snafu(display(
+        "`tls.groups` requires `tls.enabled: true`. Without it, the component skips TLS or uses \
+         its TLS library's defaults."
+    ))]
+    GroupsWithoutTls,
 
     #[snafu(display("Error setting SNI: {}", source))]
     SetSni { source: ErrorStack },
