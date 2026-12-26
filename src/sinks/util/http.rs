@@ -521,7 +521,20 @@ where
             }
 
             let (parts, body) = response.into_parts();
-            let mut body = body.collect().await?.aggregate();
+            // A transport failure while reading the body (the peer closes before the declared
+            // length, the connection resets) is a request failure like one before the headers:
+            // wrap it as `HttpError::CallRequest` so the retry policy sees its own error type.
+            // Left as a raw boxed `hyper::Error`, the policy drops the request as an unexpected
+            // error and the driver finalizes the batch `Rejected`, even for a retriable 503 or 429.
+            // Upstream does the same since v0.62.0 (vectordotdev/vector#27094).
+            let mut body = body
+                .collect()
+                .await
+                .map_err(|error| match error.downcast::<hyper::Error>() {
+                    Ok(source) => crate::Error::from(HttpError::CallRequest { source: *source }),
+                    Err(error) => error,
+                })?
+                .aggregate();
             Ok(hyper::Response::from_parts(
                 parts,
                 body.copy_to_bytes(body.remaining()),
@@ -1185,6 +1198,48 @@ mod test {
             result.is_err(),
             "expected invalid status code to fail deserialization"
         );
+    }
+
+    #[tokio::test]
+    async fn util_http_truncated_response_body_is_a_retriable_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.ends_with(b"hello") {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "client closed before sending its body");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            // Headers promise 100 body bytes; the peer closes after 7.
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 100\r\n\r\npartial",
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let uri = format!("http://{addr}/").parse::<Uri>().unwrap();
+        let proxy = ProxyConfig::default();
+        let client = HttpClient::new(None, &proxy).unwrap();
+        let mut service = HttpBatchService::new(client, move |body: Bytes| {
+            Box::pin(ready(
+                http::Request::post(&uri).body(body).map_err(Into::into),
+            ))
+        });
+
+        let error = service.call(Bytes::from("hello")).await.unwrap_err();
+        let http_error = error
+            .downcast_ref::<HttpError>()
+            .unwrap_or_else(|| panic!("expected HttpError, got {error}"));
+        assert!(matches!(http_error, HttpError::CallRequest { .. }));
+        assert!(HttpRetryLogic::<Bytes>::default().is_retriable_error(http_error));
     }
 
     #[tokio::test]
