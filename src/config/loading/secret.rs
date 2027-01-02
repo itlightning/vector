@@ -278,4 +278,42 @@ mod tests {
         assert_eq!(first_backend_keys.len(), 1);
         assert!(first_backend_keys.contains("secret_key"));
     }
+
+    /// Without the `secrets-exec` feature, a config naming the `exec` backend is refused when
+    /// its secret backends are loaded, so the config cannot make Vector start a program.
+    #[cfg(not(feature = "secrets-exec"))]
+    #[test]
+    fn exec_backend_refused_without_feature() {
+        use super::SecretBackendLoader;
+        use crate::config::{Format, loading::loader_from_input};
+
+        let load = |input: &str| {
+            loader_from_input::<SecretBackendLoader, _, _>(
+                SecretBackendLoader::default(),
+                input.as_bytes(),
+                Format::Yaml,
+            )
+        };
+
+        // The same loader accepts a compiled-in backend, so the refusal below is the variant.
+        load(indoc! {r#"
+            secret:
+              from_file:
+                type: file
+                path: secrets.json
+        "#})
+        .expect("file backend loads");
+
+        let errors = load(indoc! {r#"
+            secret:
+              from_exec:
+                type: exec
+                command: ["/bin/sh", "-c", "true"]
+        "#})
+        .expect_err("exec backend must not load");
+        assert!(
+            errors.iter().any(|e| e.contains("unknown variant `exec`")),
+            "unexpected errors: {errors:?}"
+        );
+    }
 }
