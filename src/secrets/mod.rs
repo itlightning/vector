@@ -12,6 +12,7 @@ use crate::{
 #[cfg(feature = "secrets-aws-secrets-manager")]
 mod aws_secrets_manager;
 mod directory;
+#[cfg(feature = "secrets-exec")]
 mod exec;
 mod file;
 mod test;
@@ -20,7 +21,7 @@ mod test;
 /// in Vector config. Multiple backends can be configured. Use `SECRET[<backend_name>.<secret_key>]` to tell Vector to retrieve the secret. This placeholder is replaced by the secret
 /// retrieved from the relevant backend.
 ///
-/// When `type` is `exec`, the provided command will be run and provided a list of
+/// When `type` is `exec` (requires the `secrets-exec` feature), the provided command will be run and provided a list of
 /// secrets to fetch, determined from the configuration file, on stdin as JSON in the format:
 ///
 /// ```json
@@ -68,6 +69,7 @@ pub enum SecretBackends {
     Directory(directory::DirectoryBackend),
 
     /// Exec.
+    #[cfg(feature = "secrets-exec")]
     Exec(exec::ExecBackend),
 
     /// AWS Secrets Manager.
@@ -85,6 +87,7 @@ impl vector_lib::configurable::NamedComponent for SecretBackends {
         match self {
             Self::File(config) => config.get_component_name(),
             Self::Directory(config) => config.get_component_name(),
+            #[cfg(feature = "secrets-exec")]
             Self::Exec(config) => config.get_component_name(),
             #[cfg(feature = "secrets-aws-secrets-manager")]
             Self::AwsSecretsManager(config) => config.get_component_name(),
